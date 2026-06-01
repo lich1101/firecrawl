@@ -1,0 +1,157 @@
+# Local-only: API tại http://127.0.0.1:13002
+# Chạy: docker compose -f docker-compose.prod.yml up -d
+
+name: firecrawl
+
+x-logging: &compact-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "2"
+    compress: "true"
+
+x-common-service: &common-service
+  image: ghcr.io/firecrawl/firecrawl:latest
+  ulimits:
+    nofile:
+      soft: 65535
+      hard: 65535
+  networks:
+    - backend
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging: *compact-logging
+  restart: unless-stopped
+
+x-common-env: &common-env
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  REDIS_RATE_LIMIT_URL: ${REDIS_RATE_LIMIT_URL:-redis://redis:6379}
+  PLAYWRIGHT_MICROSERVICE_URL: ${PLAYWRIGHT_MICROSERVICE_URL:-http://playwright-service:3000/scrape}
+  POSTGRES_USER: ${POSTGRES_USER:-postgres}
+  POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-postgres}"
+  POSTGRES_DB: ${POSTGRES_DB:-postgres}
+  POSTGRES_HOST: ${POSTGRES_HOST:-nuq-postgres}
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  USE_DB_AUTHENTICATION: ${USE_DB_AUTHENTICATION:-false}
+  NUM_WORKERS_PER_QUEUE: ${NUM_WORKERS_PER_QUEUE:-1}
+  CRAWL_CONCURRENT_REQUESTS: ${CRAWL_CONCURRENT_REQUESTS:-2}
+  MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+  BROWSER_POOL_SIZE: ${BROWSER_POOL_SIZE:-1}
+  NUQ_WORKER_COUNT: ${NUQ_WORKER_COUNT:-1}
+  HARNESS_STARTUP_TIMEOUT_MS: ${HARNESS_STARTUP_TIMEOUT_MS:-120000}
+  MAX_CPU: ${MAX_CPU:-0.65}
+  MAX_RAM: ${MAX_RAM:-0.70}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  BULL_AUTH_KEY: ${BULL_AUTH_KEY}
+  LOGGING_LEVEL: ${LOGGING_LEVEL:-WARN}
+  PROXY_SERVER: ${PROXY_SERVER:-}
+  PROXY_USERNAME: ${PROXY_USERNAME:-}
+  PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+  BLOCK_MEDIA: ${BLOCK_MEDIA:-true}
+
+services:
+  playwright-service:
+    image: ghcr.io/firecrawl/playwright-service:latest
+    environment:
+      PORT: 3000
+      PROXY_SERVER: ${PROXY_SERVER:-}
+      PROXY_USERNAME: ${PROXY_USERNAME:-}
+      PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+      BLOCK_MEDIA: ${BLOCK_MEDIA:-true}
+      MAX_CONCURRENT_PAGES: ${CRAWL_CONCURRENT_REQUESTS:-2}
+    networks:
+      - backend
+    cpus: 0.75
+    mem_limit: 384M
+    memswap_limit: 512M
+    restart: unless-stopped
+    logging: *compact-logging
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=128m
+
+  api:
+    <<: *common-service
+    environment:
+      <<: *common-env
+      HOST: "0.0.0.0"
+      PORT: ${INTERNAL_PORT:-3002}
+      EXTRACT_WORKER_PORT: ${EXTRACT_WORKER_PORT:-3004}
+      WORKER_PORT: ${WORKER_PORT:-3005}
+      NUQ_RABBITMQ_URL: amqp://rabbitmq:5672
+      ENV: local
+    depends_on:
+      redis:
+        condition: service_started
+      playwright-service:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      nuq-postgres:
+        condition: service_started
+    ports:
+      - "127.0.0.1:13002:${INTERNAL_PORT:-3002}"
+    command: node dist/src/harness.js --start-docker
+    cpus: 1.25
+    mem_limit: 1536M
+    memswap_limit: 2G
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3002/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  redis:
+    image: redis:alpine
+    networks:
+      - backend
+    command: redis-server --bind 0.0.0.0 --maxmemory 64mb --maxmemory-policy allkeys-lru --save ""
+    cpus: 0.15
+    mem_limit: 96M
+    restart: unless-stopped
+    logging: *compact-logging
+
+  rabbitmq:
+    image: rabbitmq:3-alpine
+    networks:
+      - backend
+    command: rabbitmq-server
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    cpus: 0.2
+    mem_limit: 192M
+    restart: unless-stopped
+    logging: *compact-logging
+
+  nuq-postgres:
+    image: ghcr.io/firecrawl/nuq-postgres:latest
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    volumes:
+      - nuq_postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    cpus: 0.35
+    mem_limit: 256M
+    restart: unless-stopped
+    logging: *compact-logging
+
+volumes:
+  nuq_postgres_data:
+
+networks:
+  backend:
+    driver: bridge
